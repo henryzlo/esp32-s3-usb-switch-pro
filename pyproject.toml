@@ -1,0 +1,15 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "liminal-switch"
+version = "1.0.0"
+description = "Control an ESP32-S3 wired Switch Pro Controller over Bluetooth LE"
+readme = "README.md"
+requires-python = ">=3.10"
+license = {file = "LICENSE"}
+dependencies = ["bleak==3.0.1"]
+
+[tool.setuptools]
+py-modules = ["liminal_switch"]
