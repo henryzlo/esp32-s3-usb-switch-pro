@@ -7,7 +7,7 @@ The ESP32-S3 presents a wired Nintendo Switch Pro Controller on its native USB p
 For an application with Python 3.10 or later, install the SDK in its environment:
 
 ```sh
-python -m pip install 'liminal-switch @ git+https://github.com/henryzlo/esp32-s3-usb-switch-pro.git@v1.0.0'
+python -m pip install 'liminal-switch @ git+https://github.com/henryzlo/esp32-s3-usb-switch-pro.git@v1.1.0'
 python -m liminal_switch
 ```
 
@@ -41,16 +41,21 @@ The N8R2 board tested here identifies its COM bridge as WCH USB Single Serial (U
 ```python
 import asyncio
 
-from liminal_switch import Button, SwitchProController
+from liminal_switch import NintendoSwitchController, Button, DPad
 
 
 async def main():
-    async with SwitchProController() as controller:
+    async with NintendoSwitchController() as controller:
         await controller.tap(Button.A)
         await controller.press(Button.ZR)
         await controller.tap(Button.X, Button.L, duration=0.15)
         await controller.release(Button.ZR)
-        await controller.set_dpad(Button.UP, Button.RIGHT)
+        await controller.set_dpad(DPad.UP_RIGHT)
+        await asyncio.sleep(0.2)
+        await controller.set_dpad(DPad.CENTER)
+        await controller.set_left_stick(1, 0)
+        await controller.set_right_stick(0, -1)
+        await asyncio.sleep(0.2)
         await controller.set_sticks(left=(0.6, 0), right=(0, -0.5))
         await asyncio.sleep(0.3)
         await controller.neutral()
@@ -59,7 +64,32 @@ async def main():
 asyncio.run(main())
 ```
 
-Stick axes run from `-1` to `1`. Positive X is right and positive Y is up. Pass `(0, 0)` to center an individual stick, or call `set_dpad()` with no directions to center the D-pad. `Button.L_STICK` and `Button.R_STICK` click the sticks. Pass multiple buttons or combine them with `|` to send a chord in one write. A tap releases only its temporary contribution, so buttons already held stay held.
+The public SDK exports `NintendoSwitchController`, `Button`, and `DPad`. Version 1.1 works with the 1.0 BLE firmware. Existing code can still import `SwitchProController` as a deprecated alias and use `set_dpad(Button.UP, Button.RIGHT)`.
+
+Use `set_dpad()` to replace the held direction. For a temporary direction or a chord, use `await controller.tap(DPad.UP_RIGHT, Button.A)`. The eight directions are `UP`, `UP_RIGHT`, `RIGHT`, `DOWN_RIGHT`, `DOWN`, `DOWN_LEFT`, `LEFT`, and `UP_LEFT`.
+
+Use `Button.L_STICK` and `Button.R_STICK` to click the sticks. Pass multiple buttons or combine them with `|` to send a chord in one write. A tap preserves buttons already held.
+
+### Holding and moving sticks
+
+A stick **stays where you set it** while the connection is active. Each axis ranges from `-1` to `1`. Positive X is right and positive Y is up. Use `(0, 0)` to center one stick. Calling `neutral()` releases every control.
+
+Within the async controller session, hold right for a second and then sweep through center to the left:
+
+```python
+await controller.set_left_stick(1, 0)
+try:
+    await asyncio.sleep(1)
+    for step in range(1, 21):
+        await controller.set_left_stick(1 - step / 10, 0)
+        await asyncio.sleep(0.03)
+finally:
+    await controller.set_left_stick(0, 0)
+```
+
+Each call sends one position. The sweep duration includes Bluetooth write time. Use `await asyncio.sleep()` so the SDK can keep refreshing held inputs. Blocking the event loop with `time.sleep()` can trigger the firmware timeout.
+
+`set_left_stick(x, y)` and `set_right_stick(x, y)` preserve the other stick and held buttons. Use `set_sticks(left=(0.5, 0), right=(0, -1))` to move both at once.
 
 Context exit sends neutral and disconnects. The board also clears its input state on BLE disconnect and after 350 ms without a valid state write, with Python refreshing the state every 75 ms. The custom BLE service accepts one nearby client at a time and does not require pairing.
 

@@ -2,17 +2,20 @@
 
 import argparse
 import asyncio
-from enum import IntFlag
+from enum import Enum, IntFlag
 import math
 import struct
+import warnings
 
 from bleak import BleakClient, BleakScanner
 from bleak.exc import BleakError
 
-DEVICE_NAME = "Liminal Switch"
-SERVICE_UUID = "397fe401-a65d-4d98-aafa-5174ab81d29b"
-INPUT_UUID = "397fe402-a65d-4d98-aafa-5174ab81d29b"
-STATUS_UUID = "397fe403-a65d-4d98-aafa-5174ab81d29b"
+__all__ = ["NintendoSwitchController", "Button", "DPad"]
+
+_DEVICE_NAME = "Liminal Switch"
+_SERVICE_UUID = "397fe401-a65d-4d98-aafa-5174ab81d29b"
+_INPUT_UUID = "397fe402-a65d-4d98-aafa-5174ab81d29b"
+_STATUS_UUID = "397fe403-a65d-4d98-aafa-5174ab81d29b"
 _STATE = struct.Struct("<BI4h")
 _VERSION = 1
 _KEEPALIVE = 0.075
@@ -40,12 +43,29 @@ class Button(IntFlag):
     RIGHT = 1 << 17
 
 
+class DPad(Enum):
+    """A centered D-pad or one of its eight possible directions."""
+
+    CENTER = Button(0)
+    UP = Button.UP
+    UP_RIGHT = Button.UP | Button.RIGHT
+    RIGHT = Button.RIGHT
+    DOWN_RIGHT = Button.DOWN | Button.RIGHT
+    DOWN = Button.DOWN
+    DOWN_LEFT = Button.DOWN | Button.LEFT
+    LEFT = Button.LEFT
+    UP_LEFT = Button.UP | Button.LEFT
+
+
+_VALID_DIRECTIONS = {direction.value for direction in DPad}
 _DPAD = Button.UP | Button.DOWN | Button.LEFT | Button.RIGHT
 
 
 def _mask(buttons):
     result = Button(0)
     for button in buttons:
+        if isinstance(button, DPad):
+            button = button.value
         if not isinstance(button, Button) or int(button) & ~0x3FFFF:
             raise ValueError(f"Invalid controller button: {button!r}")
         result |= button
@@ -58,10 +78,10 @@ def _axis(value):
     return round(value * 32767)
 
 
-class SwitchProController:
+class NintendoSwitchController:
     """Use as an async context manager to connect, send inputs, and disconnect."""
 
-    def __init__(self, name=DEVICE_NAME, *, address=None, scan_timeout=10.0):
+    def __init__(self, name=_DEVICE_NAME, *, address=None, scan_timeout=10.0):
         self.name = name
         self.address = address
         self.scan_timeout = scan_timeout
@@ -95,11 +115,11 @@ class SwitchProController:
                 return (advertisement.local_name or device.name) == self.name
 
             device = await BleakScanner.find_device_by_filter(
-                matches, timeout=self.scan_timeout, service_uuids=[SERVICE_UUID]
+                matches, timeout=self.scan_timeout, service_uuids=[_SERVICE_UUID]
             )
             if device is None:
                 raise ConnectionError(f"Could not find {self.address or self.name} over Bluetooth LE")
-            client = BleakClient(device, services=[SERVICE_UUID], timeout=self.scan_timeout)
+            client = BleakClient(device, services=[_SERVICE_UUID], timeout=self.scan_timeout)
             try:
                 await client.connect()
                 self._client = client
@@ -152,7 +172,7 @@ class SwitchProController:
         try:
             await asyncio.wait_for(
                 client.write_gatt_char(
-                    INPUT_UUID, _STATE.pack(_VERSION, int(buttons), *self._axes), response=True
+                    _INPUT_UUID, _STATE.pack(_VERSION, int(buttons), *self._axes), response=True
                 ),
                 timeout=_WRITE_TIMEOUT,
             )
@@ -173,7 +193,7 @@ class SwitchProController:
         except Exception as error:
             self._failure = error
 
-    async def press(self, *buttons):
+    async def press(self, *buttons: Button | DPad) -> None:
         """Hold one or more buttons until released."""
         chord = _mask(buttons)
         async with self._lock:
@@ -181,7 +201,7 @@ class SwitchProController:
             self._buttons |= chord
             await self._send()
 
-    async def release(self, *buttons):
+    async def release(self, *buttons: Button | DPad) -> None:
         """Release one or more held buttons."""
         chord = _mask(buttons)
         async with self._lock:
@@ -189,7 +209,7 @@ class SwitchProController:
             self._buttons &= ~chord
             await self._send()
 
-    async def tap(self, *buttons, duration=0.12):
+    async def tap(self, *buttons: Button | DPad, duration: float = 0.12) -> None:
         """Hold a chord briefly while preserving other held buttons."""
         if not math.isfinite(duration) or duration <= 0:
             raise ValueError("Tap duration must be positive and finite")
@@ -206,21 +226,50 @@ class SwitchProController:
                 if self._taps.pop(token, None) is not None:
                     await self._send()
 
-    async def set_dpad(self, *directions):
-        """Replace the held D-pad directions. Pass none to center it."""
-        directions = _mask(directions)
+    async def set_dpad(
+        self, direction: DPad | Button = DPad.CENTER, *additional: Button
+    ) -> None:
+        """Replace the D-pad direction. Call without arguments to center it."""
+        if isinstance(direction, DPad) and additional:
+            raise ValueError("Pass one DPad direction, such as DPad.UP_RIGHT")
+        # The original SDK accepted individual Button directions as positional arguments.
+        directions = _mask((direction, *additional))
         if directions & ~_DPAD:
-            raise ValueError("Use Button.UP, DOWN, LEFT, or RIGHT for the D-pad")
-        if ((directions & (Button.UP | Button.DOWN)) == (Button.UP | Button.DOWN)
-                or (directions & (Button.LEFT | Button.RIGHT)) == (Button.LEFT | Button.RIGHT)):
+            raise ValueError("Expected a D-pad direction")
+        if directions not in _VALID_DIRECTIONS:
             raise ValueError("D-pad directions cannot oppose one another")
         async with self._lock:
             self._connected_client()
             self._buttons = (self._buttons & ~_DPAD) | directions
             await self._send()
 
-    async def set_sticks(self, *, left=None, right=None):
-        """Set either or both (x, y) pairs. Positive x is right, positive y is up."""
+    async def set_left_stick(self, x: float, y: float) -> None:
+        """Set and hold the left stick until changed. Use (0, 0) to center it.
+
+        Each axis ranges from -1 to 1. Positive x is right and positive y is up.
+        Other controls keep their positions. Use await asyncio.sleep(seconds)
+        to hold for a duration, or send successive positions for a gradual move.
+        """
+        await self.set_sticks(left=(x, y))
+
+    async def set_right_stick(self, x: float, y: float) -> None:
+        """Set and hold the right stick until changed. Use (0, 0) to center it.
+
+        Each axis ranges from -1 to 1. Positive x is right and positive y is up.
+        Other controls keep their positions. Use await asyncio.sleep(seconds)
+        to hold for a duration, or send successive positions for a gradual move.
+        """
+        await self.set_sticks(right=(x, y))
+
+    async def set_sticks(
+        self, *, left: tuple[float, float] | None = None, right: tuple[float, float] | None = None
+    ) -> None:
+        """Set and hold either or both sticks in one write. Omitted sticks stay put.
+
+        Each (x, y) pair uses -1 to 1 per axis, right and up positive.
+        Positions take effect immediately. Send intermediate positions for a sweep.
+        Use (0, 0) to center a stick, or neutral() to clear every control.
+        """
         left_axes = tuple(_axis(v) for v in left) if left is not None else None
         right_axes = tuple(_axis(v) for v in right) if right is not None else None
         if any(pair is not None and len(pair) != 2 for pair in (left_axes, right_axes)):
@@ -241,14 +290,25 @@ class SwitchProController:
         """Check whether the USB host has enabled Pro Controller input reports."""
         async with self._lock:
             client = self._connected_client()
-            status = await asyncio.wait_for(client.read_gatt_char(STATUS_UUID), _WRITE_TIMEOUT)
+            status = await asyncio.wait_for(client.read_gatt_char(_STATUS_UUID), _WRITE_TIMEOUT)
             if len(status) != _STATE.size + 1 or status[0] != _VERSION:
                 raise RuntimeError("Unexpected Liminal Switch firmware protocol")
             return bool(status[-1])
 
 
+def __getattr__(name):
+    if name == "SwitchProController":
+        warnings.warn(
+            "SwitchProController has been renamed to NintendoSwitchController",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+        return NintendoSwitchController
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
 async def _main(args):
-    async with SwitchProController(address=args.address) as controller:
+    async with NintendoSwitchController(address=args.address) as controller:
         if not await controller.usb_ready():
             raise SystemExit("Bluetooth is connected. The USB controller handshake is still pending.")
         print("Bluetooth connected and USB handshake complete.")
